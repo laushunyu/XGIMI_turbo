@@ -1,0 +1,13 @@
+*.apk
+*.idsig
+*.jks
+*.keystore
+*.dpapi
+*.so
+*.o
+*.dex
+*.class
+local.properties
+.idea/
+.gradle/
+build/
