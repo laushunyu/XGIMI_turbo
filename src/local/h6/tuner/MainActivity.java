@@ -24,7 +24,23 @@ public final class MainActivity extends Activity {
     LinearLayout menu;
     int page;
     volatile boolean active;
-    boolean matched,busy;
+    volatile boolean matched;
+    boolean busy,warningShown,experimental;
+    static boolean accessAllowed(boolean verified,boolean accepted){return verified||accepted;}
+    boolean canAdjust(){return accessAllowed(matched,experimental);}
+    void offerCompatibility(){
+        if(matched||warningShown||!active||isFinishing()||isDestroyed())return;
+        warningShown=true;
+        new Panel().setTitle("此机型或固件未经验证")
+            .setMessage("可尝试游戏画质和解码设置。不同固件的设置含义可能不同，回读成功也不能保证生效。\n"+
+                "!可能黑屏、卡顿或断流。部分设置会保留，重启不一定能恢复。请先记录原值。\n"+
+                "联动后请用「关闭与恢复」，单项修改请在原入口恢复。HD0、DLP 直写、XPR 和输出时序切换不可用。")
+            .setNegativeButton("仅查看",null)
+            .setPositiveButton("了解风险，本次试用",(d,i)->{
+                experimental=true;
+                refresh("兼容试用中，请逐项核对效果。看视频前请关闭游戏模式。",true);
+            }).show();
+    }
     float scale;
     long sampledAt;
     int px(int n){return Math.round(n*scale);}
@@ -131,7 +147,14 @@ public final class MainActivity extends Activity {
             }
         };
     }
-    SharedPreferences session(){return getSharedPreferences("gameSession",MODE_PRIVATE);}
+    // Never restore a verified device's hardware backup on an unverified firmware.
+    static String settingsName(boolean verified,String fingerprint,String name){
+        return verified?name:"trial."+Integer.toHexString(fingerprint.hashCode())+"."+name;
+    }
+    SharedPreferences settings(String name){
+        return getSharedPreferences(settingsName(matched,Build.FINGERPRINT,name),MODE_PRIVATE);
+    }
+    SharedPreferences session(){return settings("gameSession");}
     String quickLabel(int i,String v){
         if(i==3)return dlpLabel(dlpSample);
         if(v==null)return "不可读";
@@ -159,7 +182,8 @@ public final class MainActivity extends Activity {
         masterCount=text(hero,"",14,DIM,242,27);masterCount.setGravity(Gravity.CENTER);
         masterHint=text(hero,"",15,WHITE,214,36);masterHint.setGravity(Gravity.CENTER);
         masterHint.setBackground(shape(0x3300d7b2,10));
-        bind(hero,10,"串流联动画质、MStar 和 DLP 低延迟（实验）。关闭时恢复 DLP 原值，不调整梯形。",this::gamePreview);
+        bind(hero,10,matched?"串流联动画质、MStar 和 DLP 低延迟（实验）。关闭时恢复 DLP 原值，不调整梯形。":
+            experimental?"尝试联动原厂游戏画质和 MStar 解码，跳过 DLP。":"仅查看，重新打开助手可选择兼容试用。",this::gamePreview);
         gap(main,12);
         LinearLayout group=layout(main,false,606,284);
         int[] tiles={6,1,4,0,5,2,8,9,3,7};
@@ -223,7 +247,7 @@ public final class MainActivity extends Activity {
         String flag=raw(live,"Param9"),aa=raw(live,"AA");
         boolean pqOn="开 · 1".equals(flag),pqOff="关 · 0".equals(flag);
         quickValue[8].setText((pqOn?"开":pqOff?"关":"未知")+(matched&&hdSnapshot(live)!=0?"  ›":" · 只读"));
-        reasons[8].setText(restoreLevel(live)>0?"插帧与菜单不一致，按确定可恢复":WHY[8]);
+        reasons[8].setText(!matched?"当前设备未验证，跳过驱动读写":restoreLevel(live)>0?"插帧与菜单不一致，按确定可恢复":WHY[8]);
         reasons[8].setTextColor(restoreLevel(live)>0?GOLD:DIM);
         quickValue[8].setTextColor(pqOn?GREEN:pqOff?WHITE:DIM);
         boolean aaReady=editable(live,"AA");
@@ -293,7 +317,7 @@ public final class MainActivity extends Activity {
         if(customSaved()){note("请先在游戏模式中选关闭，再切换图像模式",true);return;}
         if(nativeOn(live)){note("请先退出极米 HDMI 游戏模式，再切换画质",true);return;}
         Map<String,String> before=live;
-        if(before==null||!"0".equals(before.get("CurrentInputSource"))){factory();return;}
+        if(before==null||!"0".equals(before.get("CurrentInputSource"))||num(before.get("PictureMode"))<0){factory();return;}
         ArrayList<String> items=new ArrayList<>();
         ArrayList<Integer> modes=new ArrayList<>();
         for(int mode:new int[]{10,1,3,4}){
@@ -704,7 +728,7 @@ public final class MainActivity extends Activity {
         return -1;
     }
     static boolean canPreview(Map<String,String> m,String k){
-        if(m==null||!"0".equals(m.get("CurrentInputSource"))||timingId(m)<0)return false;
+        if(!hardwareVerified(m)||!"0".equals(m.get("CurrentInputSource"))||timingId(m)<0)return false;
         if("Output".equals(k))return "6".equals(m.get("capabilityIdx"))||
             "7".equals(m.get("capabilityIdx"))||
             ((timingId(m)==4||timingId(m)==7)&&"4".equals(m.get("capabilityIdx")));
@@ -861,8 +885,11 @@ public final class MainActivity extends Activity {
     static boolean validDlp(long v){
         return v==0x14010000L||v==0x14010001L;
     }
+    static boolean hardwareVerified(Map<String,String> m){
+        return m!=null&&"verified".equals(m.get("Hardware"));
+    }
     static boolean dlpSupported(Map<String,String> m){
-        if(m==null||!"0".equals(m.get("CurrentInputSource")))return false;
+        if(!hardwareVerified(m)||!"0".equals(m.get("CurrentInputSource")))return false;
         int t=timingId(m);
         return t==6||t==4;
     }
@@ -973,12 +1000,18 @@ public final class MainActivity extends Activity {
     }
     void syncDlp(Map<String,String> m){
         if(m==null)return;
+        if(!hardwareVerified(m)){
+            dlpSample=DLP_NONE;
+            for(String k:new String[]{"DlpRead","DlpDelay","DlpWrite"})m.put(k,"未验证，跳过");
+            return;
+        }
         if(!dlpScope.equals(dlpContext(m)))dlpSample=DLP_NONE;
         String value=dlpLabel(dlpSample)+(dlpSample==DLP_NONE?"":"  ·  "+dlpTime);
         m.put("DlpRead",value);m.put("DlpDelay",value);
         m.put("DlpWrite",dlpEligible(m,dlpSample)?"实验 · 单独切换":"需内置 4K60 或 1080p120 和有效读数");
     }
     void dlpInfo(){
+        if(!matched){note("当前设备未验证，DLP 硬件读写不可用",true);return;}
         if(busy){note("正在读取，请稍候",false);return;}
         String x=raw(live,"DlpXPRMode");
         String body="|低延迟硬件快照|"+dlpLabel(dlpSample)+(dlpSample==DLP_NONE?"":"   "+dlpTime)+"\n"+
@@ -996,7 +1029,7 @@ public final class MainActivity extends Activity {
         if(box.getButton(-1)!=null&&dlpSample==DLP_NONE)box.getButton(-1).requestFocus();
     }
     void sampleDlpOnce(){
-        if(!active||!ready()||live==null)return;
+        if(!matched||!active||!ready()||live==null)return;
         int epoch=dlpEpoch;
         String context=dlpContext(live);
         busy=true;
@@ -1202,7 +1235,7 @@ public final class MainActivity extends Activity {
     }
     private static native int setHd0Game(long snapshot,int target);
     static long hdSnapshot(Map<String,String> m){
-        if(m==null||!"0".equals(m.get("CurrentInputSource")))return 0;
+        if(!hardwareVerified(m)||!"0".equals(m.get("CurrentInputSource")))return 0;
         long v=Long.parseLong(m.getOrDefault("HdSnapshot","0"));
         return (int)v!=0&&((v>>>32)&65535)<=1&&(v>>>48)<=4?v:0;
     }
@@ -1306,6 +1339,7 @@ public final class MainActivity extends Activity {
         video.setVideoPath("/system/media/smartcurtain.mp4");
     }
     void displayFlags(){
+        if(!matched){note("当前设备未验证，HD0 驱动读写不可用",true);return;}
         if(live==null){note("暂时无法读取画质",true);return;}
         Map<String,String> before=live;
         long old=hdSnapshot(before);
@@ -1340,8 +1374,8 @@ public final class MainActivity extends Activity {
         new Panel().setTitle("联动详情   /   本次读取").setMessage(info)
             .setPositiveButton("知道了",null).show();
     }
-    SharedPreferences custom(){return getSharedPreferences("customSession",MODE_PRIVATE);}
-    SharedPreferences gameValues(){return getSharedPreferences("gameValues",MODE_PRIVATE);}
+    SharedPreferences custom(){return settings("customSession");}
+    SharedPreferences gameValues(){return settings("gameValues");}
     boolean customSaved(){return custom().contains("profile");}
     boolean customOn(Map<String,String> m){
         return custom().getBoolean("ready",false)&&preferNative(m)&&"3".equals(raw(m,"PictureMode"))
@@ -1351,7 +1385,7 @@ public final class MainActivity extends Activity {
         return gameValues().getString(PQ[i],GAME_PQ[i]);
     }
     SharedPreferences records(String k){
-        return picture(k)&&customSaved()?getSharedPreferences("gameHistory",MODE_PRIVATE):history();
+        return picture(k)&&customSaved()?settings("gameHistory"):history();
     }
     void enterCustom(Map<String,String> now)throws Exception{
         SharedPreferences p=custom();
@@ -1418,23 +1452,24 @@ public final class MainActivity extends Activity {
         }
         if(!original.equals(m.get("PictureMode")))m=switchProfile(m,original);
         if(nativeOn(m)!=enableNative)requestOrdinary(enableNative);
-        getSharedPreferences("gameHistory",MODE_PRIVATE).edit().clear().commit();
+        settings("gameHistory").edit().clear().commit();
         if(!p.edit().clear().commit())throw new IOException("请再次确认恢复");
     }
     void modePicker(){
         if(!ready()||live==null)return;
         final int selected=customOn(live)?1:nativeOn(live)?0:preferNative(live)&&!customSaved()?2:-1;
         String[] choices={"极米 HDMI 游戏模式     串流默认，锁定插帧和降噪",
-                          "助手游戏模式                  可单独调整运动补偿和 3D 降噪",
+                          matched?"助手游戏模式                  可单独调整运动补偿和 3D 降噪":"助手游戏模式                  仅已验证的 H6 可用",
                           "关闭                                 退出游戏画质，保留解码设置"};
         for(int i=0;i<choices.length;i++)choices[i]=(i==selected?"●    ":"○    ")+choices[i];
         String current=selected==0?"极米 HDMI 游戏模式":selected==1?"助手游戏模式":selected==2?"关闭":customSaved()?"待恢复":"暂不可调";
         new Panel().setTitle("游戏模式   /   当前  "+current)
-            .setMessage(customSaved()&&!customOn(live)?"!助手画质待恢复，请选关闭以恢复备份。":"原厂 PQ 游戏预设为 1，助手为 0。切换画质可能覆盖抗锯齿，保留 MStar 解码设置。")
+            .setMessage(!matched?"原厂接口未经验证。切换后请核对画质，MStar 解码设置保持不变。":customSaved()&&!customOn(live)?"!助手画质待恢复，请选关闭以恢复备份。":"原厂 PQ 游戏预设为 1，助手为 0。切换画质可能覆盖抗锯齿，保留 MStar 解码设置。")
             .setItems(choices,(d,n)->{
                 if(n==selected){note("已是当前模式",false);return;}
                 if(!ready())return;
                 if(n==1){
+                    if(!matched){note("助手预设仅适用于已验证的 H6，请单独调整画质",true);return;}
                     if(customSaved()){note("请先选关闭以恢复备份",true);return;}
                     customPreview(false);
                 }else if(customSaved())customPreview(n==0);
@@ -1480,7 +1515,7 @@ public final class MainActivity extends Activity {
         boolean off=nativeOn(before);
         if(!off&&!preferNative(before)){note("请使用内置输入和原厂普通游戏选项",true);return;}
         String body="|极米 HDMI 游戏模式|"+(off?"开|→  关":"关|→  开")+"\n"+
-            (off?"退出后可能恢复插帧和降噪，操作反馈可能变慢。MStar 解码保持原值。":ai(before)?"#本机 AI 画质预计变化\n"+effects(before,true):"原厂将接管运动补偿和降噪。")+
+            (off?"退出后可能恢复插帧和降噪，操作反馈可能变慢。MStar 解码保持原值。":matched&&ai(before)?"#本机 AI 画质预计变化\n"+effects(before,true):"原厂可能接管运动补偿和降噪。")+
             "\n内置应用也可请求原厂普通档。不会切换到 HDMI 输入或开启极速档。";
         new Panel().setTitle(off?"关闭 HDMI 游戏模式   /   极米":"极米 HDMI 游戏模式   /   普通档").setMessage(body)
             .setNegativeButton("取消",null).setPositiveButton(off?"关闭游戏":"强制开启",(d,n)->{
@@ -1517,7 +1552,13 @@ public final class MainActivity extends Activity {
         String game=before.get("VDEC");
         boolean on=nativeOn(before),decoder="1".equals(game);
         if(!off){
-            if(!on&&!preferNative(before)){note("需要内置输入和原厂普通游戏选项",true);return;}
+            if(!on&&!preferNative(before)){
+                if(!matched){
+                    new Panel().setTitle("无法联动画质").setMessage("未识别到兼容的内置输入和原厂游戏选项。可单独尝试 MStar 游戏模式，之后请在同一入口恢复。")
+                        .setNegativeButton("返回",null).setPositiveButton("查看解码设置",(d,i)->quick(1)).show();
+                }else note("需要内置输入和原厂普通游戏选项",true);
+                return;
+            }
             if(!valid(game)){note("解码属性不可用",true);return;}
             if(on&&decoder&&!dlpSupported(before)){linkage();return;}
         }
@@ -1538,9 +1579,9 @@ public final class MainActivity extends Activity {
             msg.append("|助手游戏模式|").append(customSaved()?"退出并恢复自定义画质":"保持关闭").append("\n");
             msg.append("|极米 HDMI 游戏模式|").append(on?"已开，保持":"关  →  开").append("\n")
                .append("|MStar 游戏模式|").append(decoder?"已开，保持":quickLabel(1,game)+"  →  开").append("\n");
-            msg.append("|DLP 低延迟（实验）|").append(dlpSupported(before)?"记录原值 → 开启":"当前时序不支持，跳过").append("\n");
+            msg.append("|DLP 低延迟（实验）|").append(!matched?"设备未验证，跳过":dlpSupported(before)?"记录原值 → 开启":"当前时序不支持，跳过").append("\n");
             if(dlpSupported(before))msg.append("关闭时按芯片原值恢复。不改梯形、抗锯齿、XPR 或输出时序。\n!可能短暂黑屏。4K60 写入尚未实测。\n");
-            if(!on&&ai(before))msg.append("#本机 AI 画质预计变化\n").append(effects(before,true));
+            if(matched&&!on&&ai(before))msg.append("#本机 AI 画质预计变化\n").append(effects(before,true));
             msg.append(decoderPlan(before)).append("两项独立设置保持原值。");
         }
         if(off?p.contains("VDEC"):!decoder)msg.append("\n!全局解码变更可能导致黑屏或断流，请重新连接串流。");
@@ -1679,7 +1720,7 @@ public final class MainActivity extends Activity {
         String title=page==5?"H6    /    全部设置":"H6  串流助手";
         text(header,title,24,WHITE,223,46).setTypeface(Typeface.DEFAULT_BOLD);
         driverSummary=text(header,"",15,GREEN,322,46);driverSummary.setGravity(Gravity.CENTER);
-        text(header,(!loaded?"正在读取":matched?"G0054":"设备未核实   ·   仅查看")+"       7.7",15,DIM,265,46).setGravity(Gravity.END|Gravity.CENTER_VERTICAL);
+        text(header,(!loaded?"正在读取":matched?"G0054":experimental?"未验证   ·   兼容试用":"设备未核实   ·   仅查看")+"       7.8",15,experimental?GOLD:DIM,265,46).setGravity(Gravity.END|Gravity.CENTER_VERTICAL);
         menu=layout(root,false,871,351);
         if(page==0){
             dashboard();
@@ -1706,7 +1747,11 @@ public final class MainActivity extends Activity {
         }catch(Exception|LinkageError ignored){}
     }
     Map<String,String> sampleDisplay(String[] props){
+        return sampleDisplay(props,matched);
+    }
+    Map<String,String> sampleDisplay(String[] props,boolean verified){
         Map<String,String> m=new HashMap<>();
+        if(verified)m.put("Hardware","verified");
         m.put("LowLatency",props[0]);
         m.put("VDEC",props[1]);
         for(int i=2;i<PROP.length;i++)if(!"AA".equals(PROP[i]))try{m.put(PROP[i],get(i));}catch(Exception ignored){}
@@ -1805,13 +1850,14 @@ public final class MainActivity extends Activity {
 
     boolean ready(){
         if(busy){note("检测中，请稍候",true);return false;}
-        if(!matched||!valid(current[0])||!valid(current[1])){note("固件或属性未核实，仅供查看",true);return false;}
+        if(!canAdjust()||!valid(current[0])||!valid(current[1])){note("未授权试用或解码属性异常，仅供查看",true);return false;}
         return true;
     }
     void refresh(){refresh(page==5?"":"方向键移动     菜单键重新读取     返回键"+(page==0?"退出":"回到首页"),false);}
     void refresh(String msg,boolean warn){
         if(busy)return;busy=true;
         ChangeProgress task=progress;
+        boolean trial=experimental;
         int epoch=dlpEpoch;
         if(task!=null)task.step(warn?"操作未确认，正在重新读取":"更新画质和解码读数","同步首页及详细设置中的当前值");
         pool.execute(()->{
@@ -1822,7 +1868,9 @@ public final class MainActivity extends Activity {
                 v[0]=get(0);v[1]=get(1);
                 v[2]=exec("/system/bin/getprop","vendor.trapezoid.xgimi.aa");
             }catch(Exception ignored){}
-            boolean match=ok&&valid(v[0])&&valid(v[1]); Map<String,String> sample=match?sampleDisplay(v):null;
+            boolean readable=valid(v[0])&&valid(v[1]);
+            boolean match=ok&&readable;
+            Map<String,String> sample=readable&&accessAllowed(match,trial)?sampleDisplay(v,match):null;
             long initial=task==null&&match&&active&&epoch==dlpEpoch&&dlpSupported(sample)?captureDlp():DLP_NONE;
             ui.post(()->{
                 if(active&&epoch==dlpEpoch&&initial!=DLP_NONE)showDlpSnapshot(initial,dlpContext(sample));
@@ -1830,10 +1878,11 @@ public final class MainActivity extends Activity {
 
                 loaded=true;
                 if(isDestroyed())return;
-                String feedback=match||warn?msg:"机型、固件或属性不匹配，已禁止写入";
+                String feedback=sample!=null||warn?msg:"机型、固件或属性不匹配，已禁止写入";
                 note(feedback,warn||!match);
                 build();
                 if(task!=null&&task==progress)task.finish(feedback,warn||!match);
+                else offerCompatibility();
             });
         });
     }
@@ -1851,7 +1900,7 @@ public final class MainActivity extends Activity {
         public void run(){
             if(!active||isDestroyed())return;
             ui.postDelayed(this,2000);
-            if((page!=0&&page!=5)||busy||!matched||dashboardRunning)return;
+            if((page!=0&&page!=5)||busy||!canAdjust()||dashboardRunning)return;
             dashboardRunning=true;
             pool.execute(()->{
                 String[] props=new String[3];
@@ -1903,7 +1952,7 @@ public final class MainActivity extends Activity {
     int tab;
     final TextView[] badges=new TextView[TABS.length], cells=new TextView[10], marks=new TextView[10];
     TextView stamp;
-    SharedPreferences history(){return getSharedPreferences("adjustments",MODE_PRIVATE);}
+    SharedPreferences history(){return settings("adjustments");}
     static int index(String k){return Arrays.asList(PROP).indexOf(k);}
     static boolean picture(String k){return Arrays.asList(FIELDS[0]).contains(k);}
     // G0054: the factory AI picture profile reports 10 on the verified firmware.
@@ -1958,21 +2007,25 @@ public final class MainActivity extends Activity {
             info(m,manager("GmTvManager"),"VideoInfo","width height frameRate videoType bHdmiOrDvi");
         }catch(Exception|LinkageError ignored){}
         m.put("Output",pair(m,"currentHorizontalRes","currentVerticalRes"," × ")+(m.containsKey("verticalFreq")?"   "+m.get("verticalFreq")+" Hz":""));
-        m.put("DisplayBranch","TI 6540 · DLP 联合校正");
-        m.put("PanelShift","本机游戏分支不使用");
+        boolean verified=hardwareVerified(m);
+        m.put("DisplayBranch",verified?"TI 6540 · DLP 联合校正":"未验证");
+        m.put("PanelShift",verified?"本机游戏分支不使用":"未验证");
         m.put("Size",pair(m,"displayWidth","displayHeight"," × "));
         m.put("Video",m.getOrDefault("VideoInfoError",pair(m,"width","height"," × ")+"   /   "+m.getOrDefault("frameRate","—")));
         m.put("VideoType",pair(m,"videoType","bHdmiOrDvi","   /   "));
-        sampleHd0(m);
+        if(verified)sampleHd0(m);
+        else m.put("HD0","未验证，跳过");
         m.put("GameState",gameStateLabel(m)+"   /   "+pair(m,"type","gameModeOpt","   /   "));
         m.put("Top",pair(m,"leftTop","rightTop","      "));
         m.put("Bottom",pair(m,"leftBottom","rightBottom","      "));
         m.put("Manual",pair(m,"manual","trap","    /    "));
         int level=num(m.get("MemcLevel"));
 
-        m.put("NoiseIds","降噪 13、14、30   /   UCD 未确认");
-        m.put("ColorIds","锐度 16   /   亮度 18   /   对比度 21");
-        m.put("CurveIds","饱和度 20   /   色温 2   /   Gamma 28");
+        if(verified){
+            m.put("NoiseIds","降噪 13、14、30   /   UCD 未确认");
+            m.put("ColorIds","锐度 16   /   亮度 18   /   对比度 21");
+            m.put("CurveIds","饱和度 20   /   色温 2   /   Gamma 28");
+        }
 
         Display.Mode dm=getWindowManager().getDefaultDisplay().getMode();
         m.put("Android",String.format(Locale.ROOT,"%d × %d    %.2f Hz",dm.getPhysicalWidth(),dm.getPhysicalHeight(),dm.getRefreshRate()));
@@ -2041,6 +2094,9 @@ public final class MainActivity extends Activity {
                     marks[i].setTextColor(DIM);
                     continue;
                 }
+                if(!matched&&Arrays.asList("PQGame","Param9","Param12","DlpRead","DlpWrite","DlpDelay","Output","DlpXPRMode").contains(k)){
+                    marks[i].setText("未适配 · 只读");marks[i].setTextColor(DIM);continue;
+                }
                 if("PQGame".equals(k)){marks[i].setText("驱动 / 预设   ›");marks[i].setTextColor(GOLD);continue;}
                 if(k.equals("DlpWrite")){marks[i].setText("硬件诊断   ›");marks[i].setTextColor(GOLD);continue;}
                 if(k.equals("DlpDelay")||k.equals("DlpRead")||k.equals("Output")||k.equals("DlpXPRMode")){
@@ -2083,6 +2139,9 @@ public final class MainActivity extends Activity {
             if(field.equals("Video"))desc="原厂接口返回宽、高和帧率原值，可能为空或为 0，不能据此判断 Moonlight 的实际帧率。";
             if(k.equals("DlpDelay")){dlpInfo();return;}
             if(k.equals("Output")||k.equals("DlpXPRMode")){previewOutput(k);return;}
+            if(!matched&&Arrays.asList("DisplayBranch","PanelShift","currentTimingIdx","capabilityIdx").contains(k)){
+                note("当前设备未验证，无法按 H6 的硬件编号解释",true);return;
+            }
             if(k.equals("DisplayBranch")||k.equals("PanelShift")){
                 infoDialog("G0054   /   固件配置","DLP 类型 11 对应 TI 6540，低延迟支持位为 1。梯形校正类型 6 通过 DLP 处理游戏请求。支持位不能说明当前已开启。\n\nPanel DCLK Shift 调整面板时钟。游戏代码仅在类型 3 的 C788 分支调用它，本机无须设置。",false);return;
             }
